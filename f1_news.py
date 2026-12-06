@@ -58,6 +58,7 @@ SOURCES = [
 
 POST_INTERVAL_HOURS = float(os.environ.get("POST_INTERVAL_HOURS", "5"))  # فاصله بین دو نوبت انتشار
 POSTS_PER_SLOT = int(os.environ.get("POSTS_PER_SLOT", "3"))    # در هر نوبت چند خبر (جدیدترین‌ها)
+WINTER_INTERVAL_HOURS = float(os.environ.get("WINTER_INTERVAL_HOURS", "48"))  # حالت زمستونی: هر ۲ روز
 MAX_WINDOW_HOURS = 12                 # حتی بعد از خاموشی طولانی، خبر قدیمی‌تر از این منتشر نمی‌شه
 SUMMARY_CHARS = 300                   # طول خلاصه انگلیسی قبل از ترجمه
 
@@ -103,7 +104,7 @@ def tg(method, params=None, timeout=30):
 
 def load_state():
     st = {"seen": [], "titles": [], "offset": 0, "done": [],
-          "enabled": True, "last_post": "", "cmds_set": False}
+          "enabled": True, "last_post": "", "cmds_ver": 0, "winter": False}
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
             st.update(json.load(f))
@@ -667,7 +668,17 @@ def new_posts(st, since):
 
 HELP = ("/news_off ← خاموش کردن بخش خبر\n"
         "/news_on ← روشن کردن بخش خبر\n"
+        "/winter_on ← حالت زمستونی (هر ۲ روز یک‌بار خبر)\n"
+        "/winter_off ← برگشت به حالت عادی (هر ۵ ساعت)\n"
         "/news_status ← وضعیت فعلی")
+
+
+def interval_hours(st):
+    return WINTER_INTERVAL_HOURS if st.get("winter") else POST_INTERVAL_HOURS
+
+
+def _every_text(hours):
+    return "هر ۲ روز" if hours == 48 else f"هر {hours:g} ساعت"
 
 
 def _parse_iso(x):
@@ -685,15 +696,16 @@ def _fmt_iran(dt):
 def status_text(st):
     on = st.get("enabled", True)
     lines = [f"وضعیت بخش خبر: {'🟢 روشن' if on else '🔴 خاموش'}"]
+    lines.append("حالت: " + ("❄️ زمستونی" if st.get("winter") else "عادی"))
     last = _parse_iso(st.get("last_post", ""))
     if last:
         lines.append(f"آخرین انتشار: {_fmt_iran(last)} (به وقت ایران)")
     if on:
         if last:
-            lines.append("انتشار بعدی: بعد از " + _fmt_iran(last + timedelta(hours=POST_INTERVAL_HOURS)))
+            lines.append("انتشار بعدی: بعد از " + _fmt_iran(last + timedelta(hours=interval_hours(st))))
         else:
             lines.append("انتشار بعدی: در اولین اجرا")
-    lines.append(f"تنظیم: هر {POST_INTERVAL_HOURS:g} ساعت، {POSTS_PER_SLOT} خبر")
+    lines.append(f"تنظیم: {_every_text(interval_hours(st))}، {POSTS_PER_SLOT} خبر")
     return "\n".join(lines)
 
 
@@ -728,16 +740,29 @@ def process_commands(st):
             st["enabled"] = True
             _reply(chat_id, "🟢 بخش خبر روشن شد. در اولین نوبت خبرهای جدید منتشر می‌شن.")
             print("news turned ON by admin")
+        elif cmd == "/winter_on":
+            st["winter"] = True
+            _reply(chat_id, "❄️ حالت زمستونی روشن شد. از حالا هر ۲ روز یک‌بار جدیدترین خبرها "
+                            "منتشر می‌شن. برای برگشت: /winter_off")
+            print("winter mode ON")
+        elif cmd == "/winter_off":
+            st["winter"] = False
+            _reply(chat_id, f"☀️ حالت زمستونی خاموش شد. دوباره {_every_text(POST_INTERVAL_HOURS)} "
+                            "خبر منتشر می‌شه.")
+            print("winter mode OFF")
         elif cmd == "/news_status":
             _reply(chat_id, status_text(st))
         elif cmd in ("/start", "/id", "/help"):
             _reply(chat_id, f"Chat ID: {chat_id}\n\n{HELP}")
-    if not st.get("cmds_set"):
+    if st.get("cmds_ver", 0) < 2:
         cmds = [{"command": "news_on", "description": "روشن کردن بخش خبر"},
                 {"command": "news_off", "description": "خاموش کردن بخش خبر"},
+                {"command": "winter_on", "description": "حالت زمستونی: هر ۲ روز یک‌بار"},
+                {"command": "winter_off", "description": "برگشت به حالت عادی"},
                 {"command": "news_status", "description": "وضعیت بخش خبر"}]
         r = tg("setMyCommands", {"commands": json.dumps(cmds)})
-        st["cmds_set"] = bool(r.get("ok"))
+        if r.get("ok"):
+            st["cmds_ver"] = 2
 
 
 # ====================== اجرا ======================
@@ -790,14 +815,15 @@ def main():
         save_state(st)
         return
 
-    interval = timedelta(hours=POST_INTERVAL_HOURS)
+    interval = timedelta(hours=interval_hours(st))
     last = _parse_iso(st.get("last_post", ""))
     if mode != "now" and last and now - last < interval:
         print("هنوز نوبت انتشار نرسیده؛ بعدی بعد از", _fmt_iran(last + interval))
         save_state(st)
         return
 
-    since = max(last or (now - interval), now - timedelta(hours=MAX_WINDOW_HOURS))
+    since = max(last or (now - interval),
+                now - timedelta(hours=max(MAX_WINDOW_HOURS, interval_hours(st))))
     count = new_posts(st, since)
     if count:
         st["last_post"] = datetime.now(timezone.utc).isoformat()
